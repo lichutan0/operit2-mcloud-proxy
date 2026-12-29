@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "toolpkg_id": "com.operit.mcloud_proxy",
+  "version": "0.1.0",
+  "api_version": "2.0.1",
+  "author": "operit",
+  "main": "dist/main.js",
+  "display_name": {
+    "zh": "mc-loud-proxy 云盘灵犀",
+    "en": "mc-loud-proxy (Mobile Cloud Lumi)"
+  },
+  "description": {
+    "zh": "在本机 Linux 终端里运行 mc-loud-proxy：把中国移动云盘内置 AI（灵犀）包装成 OpenAI 兼容接口（127.0.0.1:8787），并注册为 Operit2 的 AI 提供商；侧边栏提供 /setup 设置面板。",
+    "en": "Runs mc-loud-proxy in the local Linux terminal: wraps China Mobile Cloud's built-in AI (Lumi) as an OpenAI-compatible endpoint (127.0.0.1:8787) and registers it as an Operit2 AI provider, with a sidebar /setup console."
+  },
+  "logo": "package_logo",
+  "enabled_by_default": false,
+  "resources": [
+    {
+      "key": "package_logo",
+      "path": "resources/logo.svg",
+      "mime": "image/svg+xml"
+    }
+  ],
+  "subpackages": []
+}

@@ -1,0 +1,189 @@
+/**
+ * 最小自测：用一个本地假 OpenAI 服务验证 provider 的流式解析与 tool_calls 转译。
+ * 运行：node test/provider-check.js
+ */
+const http = require("http");
+const path = require("path");
+
+const captured = [];
+globalThis.sendIntermediateResult = (value) => captured.push(value);
+
+// 最小 OkHttp 实现：转发到本地 node:http，并按 chunk 事件回调
+globalThis.OkHttp = {
+    newBuilder() {
+        const cfg = { timeouts: 30000 };
+        const builder = {
+            connectTimeout() { return builder; },
+            readTimeout() { return builder; },
+            writeTimeout() { return builder; },
+            followRedirects() { return builder; },
+            build() {
+                return {
+                    newRequest() {
+                        const req = { url: "", method: "GET", headers: {}, body: null };
+                        const rb = {
+                            url(u) { req.url = u; return rb; },
+                            method(m) { req.method = m; return rb; },
+                            headers(h) { req.headers = h; return rb; },
+                            body(b) { req.body = b; return rb; },
+                            build() { return { execute }; },
+                        };
+                        return rb;
+                    },
+                };
+            },
+        };
+        void cfg;
+        return builder;
+    },
+};
+
+function execute(options) {
+    const req = this; // built request object? see below
+    return Promise.reject(new Error("unreached"));
+}
+
+// 重新构造：上面的写法不便取到 req，直接覆盖 newRequest
+globalThis.OkHttp.newBuilder = () => ({
+    connectTimeout() { return this; },
+    readTimeout() { return this; },
+    writeTimeout() { return this; },
+    followRedirects() { return this; },
+    build() {
+        return {
+            newRequest() {
+                const req = { url: "", method: "GET", headers: {}, body: null };
+                const rb = {
+                    url(u) { req.url = u; return rb; },
+                    method(m) { req.method = m; return rb; },
+                    headers(h) { req.headers = h; return rb; },
+                    body(b) { req.body = b; return rb; },
+                    build() {
+                        return {
+                            execute(options = {}) {
+                                return new Promise((resolve, reject) => {
+                                    const u = new URL(req.url);
+                                    const r = http.request({ hostname: u.hostname, port: u.port, path: u.pathname + u.search, method: req.method, headers: req.headers }, (res) => {
+                                        let full = "";
+                                        res.on("data", (chunk) => {
+                                            const text = chunk.toString("utf8");
+                                            full += text;
+                                            if (options.onIntermediateResult) options.onIntermediateResult({ type: "chunk", chunk: text });
+                                        });
+                                        res.on("end", () => {
+                                            resolve({
+                                                statusCode: res.statusCode,
+                                                headers: res.headers,
+                                                text: () => full,
+                                            });
+                                        });
+                                    });
+                                    r.on("error", reject);
+                                    if (req.body) r.write(req.body);
+                                    r.end();
+                                });
+                            },
+                        };
+                    },
+                };
+                return rb;
+            },
+        };
+    },
+});
+
+async function main() {
+    const server = http.createServer((req, res) => {
+        let body = "";
+        req.on("data", (c) => (body += c));
+        req.on("end", () => {
+            if (req.url.endsWith("/v1/models")) {
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(JSON.stringify({ object: "list", data: [
+                    { id: "huoshan_deepseek_v4_1_flash", display_name: "DeepSeek-V4.1-Flash", reasoning: true },
+                    { id: "blian_qwen38_max", display_name: "qwen3.8-Max" },
+                ] }));
+                return;
+            }
+            if (req.url.endsWith("/health")) {
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: true, service: "mcloud-ai-proxy", model: "huoshan_deepseek_v4_1_flash", authorizationConfigured: true, tokenExpiresAt: "2027-01-03T10:15:55.098Z" }));
+                return;
+            }
+            if (req.url.endsWith("/v1/chat/completions")) {
+                const parsed = JSON.parse(body || "{}");
+                if (parsed.messages && parsed.messages.some((m) => String(m.content).includes("CALL_TOOL"))) {
+                    res.writeHead(200, { "content-type": "text/event-stream" });
+                    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "我来查一下。 " } }] })}\n\n`);
+                    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_abc", type: "function", function: { name: "list_files", arguments: "" } }] } }] })}\n\n`);
+                    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: "{\"path\":\".\"}" } }] } }] })}\n\n`);
+                    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
+                    res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 } })}\n\n`);
+                    res.write("data: [DONE]\n\n");
+                    res.end();
+                    return;
+                }
+                res.writeHead(200, { "content-type": "text/event-stream" });
+                res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "你好，" } }] })}\n\n`);
+                res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "世界！" } }] })}\n\n`);
+                res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 } })}\n\n`);
+                res.write("data: [DONE]\n\n");
+                res.end();
+                return;
+            }
+            res.writeHead(404);
+            res.end("");
+        });
+    });
+    await new Promise((resolve) => server.listen(18787, "127.0.0.1", resolve));
+
+    const provider = require(path.join(__dirname, "..", "dist", "provider", "index.js"));
+    const payloadBase = {
+        providerId: "mcloud_proxy",
+        config: { id: "cfg", name: "x", apiProviderType: "mcloud_proxy", apiProviderTypeId: "mcloud_proxy", apiKey: "", apiEndpoint: "http://127.0.0.1:18787/v1", modelId: "huoshan_deepseek_v4_1_flash", customHeaders: {}, customParameters: [], enableDirectImageProcessing: false, enableDirectAudioProcessing: false, enableDirectVideoProcessing: false, enableGoogleSearch: false, enableClaude1hPromptCache: false, enableToolCall: true, requestLimitPerMinute: 0, maxConcurrentRequests: 0, locale: "zh-CN" },
+    };
+
+    const models = await provider.listModels({ eventPayload: payloadBase });
+    if (!models.models || models.models.length !== 2 || models.models[0].id !== "huoshan_deepseek_v4_1_flash") throw new Error("listModels failed: " + JSON.stringify(models));
+    console.log("listModels ok:", JSON.stringify(models.models.map((m) => m.id)));
+
+    const test = await provider.testConnection({ eventPayload: payloadBase });
+    if (!test.success) throw new Error("testConnection failed: " + JSON.stringify(test));
+    console.log("testConnection ok:", test.message);
+
+    const reply = await provider.sendMessage({ eventPayload: { ...payloadBase, chatHistory: [{ kind: "USER", content: "你好" }] } });
+    if (reply.text !== "你好，世界！") throw new Error("plain reply failed: " + JSON.stringify(reply));
+    if (!reply.usage || reply.usage.input !== 5 || reply.usage.output !== 3) throw new Error("usage failed: " + JSON.stringify(reply));
+    console.log("plain stream ok:", JSON.stringify(reply));
+
+    captured.length = 0;
+    const toolReply = await provider.sendMessage({ eventPayload: {
+        ...payloadBase,
+        chatHistory: [{ kind: "USER", content: "CALL_TOOL 读取目录" }],
+        availableTools: [{ name: "list_files", description: "列出目录", parametersStructured: [{ name: "path", type: "string", description: "目录", required: true }] }],
+    } });
+    const streamed = captured.filter((x) => x.chunk).map((x) => x.chunk).join("");
+    if (!streamed.includes("我来查一下。")) throw new Error("streamed text chunk missing: " + JSON.stringify(captured));
+    if (!captured.some((x) => x.toolCall && x.toolCall.function.name === "list_files")) throw new Error("toolCall chunk missing: " + JSON.stringify(captured));
+    if (!captured.some((x) => x.toolCallsDone)) throw new Error("toolCallsDone missing");
+    if (!toolReply.toolCalls || toolReply.toolCalls.length !== 1 || toolReply.toolCalls[0].function.arguments !== "{\"path\":\".\"}") throw new Error("toolReply failed: " + JSON.stringify(toolReply));
+    console.log("tool call ok:", JSON.stringify(toolReply.toolCalls));
+
+    // 错误路径：HTTP 401
+    const badServer = http.createServer((req, res) => { res.writeHead(401, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "invalid proxy api key" } })); });
+    await new Promise((resolve) => badServer.listen(18788, "127.0.0.1", resolve));
+    let failed = false;
+    try {
+        await provider.sendMessage({ eventPayload: { ...payloadBase, config: { ...payloadBase.config, apiEndpoint: "http://127.0.0.1:18788/v1" }, chatHistory: [{ kind: "USER", content: "hi" }] } });
+    } catch (e) {
+        failed = String(e.message).includes("401") && String(e.message).includes("invalid proxy api key");
+    }
+    if (!failed) throw new Error("401 path did not surface error");
+    console.log("error path ok");
+
+    server.close();
+    badServer.close();
+    console.log("ALL OK");
+}
+
+main().catch((e) => { console.error("FAIL:", e); process.exit(1); });

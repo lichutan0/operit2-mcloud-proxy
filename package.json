@@ -1,0 +1,16 @@
+{
+  "name": "operit2-mcloud-proxy",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Operit2 ToolPkg that hosts mc-loud-proxy locally and registers it as an AI provider.",
+  "license": "MIT",
+  "scripts": {
+    "clean": "node scripts/clean.js",
+    "build": "tsc -p tsconfig.json",
+    "pack": "node scripts/pack.js",
+    "release": "npm run clean && npm run build && npm run pack"
+  },
+  "devDependencies": {
+    "typescript": "^5.4.0"
+  }
+}
