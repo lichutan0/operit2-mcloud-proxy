@@ -54,8 +54,13 @@ if command -v node >/dev/null 2>&1; then pick "$(command -v node)" || true; fi
 if [ -z "$NODE_BIN" ]; then pick ${q(`${NODE_DIR}/bin/node`)} || true; fi
 echo "MCLP_NODE=$NODE_BIN"
 echo "MCLP_NODE_VERSION=\${NODE_VERSION:-\$FOUND_VERSION}"
-if [ -f ${q(`${APP_DIR}/server.mjs`)} ]; then echo "MCLP_APP=1"; else echo "MCLP_APP=0"; fi
+APP_OK=1
+for f in ${APP_FILES.map(q).join(" ")}; do
+  if [ ! -s ${q(APP_DIR)}/"$f" ]; then APP_OK=0; fi
+done
+if [ "$APP_OK" = "1" ]; then echo "MCLP_APP=1"; else echo "MCLP_APP=0"; fi
 `;
+
 
 export async function detectRuntime(log: OpLog = nullLog): Promise<RuntimeDetect> {
     const result = await run(DETECT_SCRIPT, 15000);
@@ -74,22 +79,57 @@ export async function detectRuntime(log: OpLog = nullLog): Promise<RuntimeDetect
     };
 }
 
-/** 下载网关代码（curl / wget 依次尝试）。幂等：已存在则跳过。 */
+/** 下载网关代码（curl / wget 依次尝试）。
+ *
+ * 先下到临时目录，逐个校验（非空）并记录下来，再从临时目录移入 APP_DIR；
+ * 已完整安装过的文件跳过，缺失或不完整的文件（无安装记录 / 大小不符）重新下载。
+ */
 export async function installApp(log: OpLog = nullLog): Promise<{ success: boolean; message: string }> {
     const script = `
 set -u
-mkdir -p ${q(APP_DIR)} ${q(DATA_DIR)}
-if [ -f ${q(`${APP_DIR}/server.mjs`)} ]; then echo "MCLP_STEP=cached"; echo "MCLP_APP=1"; exit 0; fi
+APP=${q(APP_DIR)}
+mkdir -p "$APP" ${q(DATA_DIR)}
 dl() {
   if command -v curl >/dev/null 2>&1; then curl -fsSL --max-time 180 -o "$2" "$1" && return 0; fi
   if command -v wget >/dev/null 2>&1; then wget -q --timeout=180 -O "$2" "$1" && return 0; fi
   return 1
 }
-failed=""
+verify() {
+  f="$1"
+  [ -s "$APP/$f" ] || return 1
+  [ -f "$APP/.mclp-ok-$f" ] || return 1
+  recorded="$(cat "$APP/.mclp-ok-$f" 2>/dev/null || echo "")"
+  case "$recorded" in ""|*[!0-9]*) return 1;; esac
+  actual="$(wc -c < "$APP/$f" 2>/dev/null | tr -d ' ')"
+  [ "$recorded" = "$actual" ] || return 1
+  [ "$actual" -ge 100 ] || return 1
+  return 0
+}
+need=""
 for f in ${APP_FILES.map(q).join(" ")}; do
-  if ! dl ${q(REPO_RAW)}/"$f" ${q(APP_DIR)}/"$f"; then failed="$failed $f"; fi
+  if ! verify "$f"; then need="$need $f"; fi
 done
+if [ -z "$need" ]; then echo "MCLP_STEP=cached"; echo "MCLP_APP=1"; exit 0; fi
+TMP="${DATA_DIR}/app-download"
+rm -rf "$TMP"
+mkdir -p "$TMP"
+failed=""
+for f in $need; do
+  rm -f "$APP/.mclp-ok-$f"
+  if ! dl ${q(REPO_RAW)}/"$f" "$TMP/$f"; then failed="$failed $f"; continue; fi
+  if [ ! -s "$TMP/$f" ]; then failed="$failed $f"; continue; fi
+  size="$(wc -c < "$TMP/$f" 2>/dev/null | tr -d ' ')"
+  case "$size" in ""|*[!0-9]*) failed="$failed $f"; continue;; esac
+  if [ "$size" -lt 100 ]; then failed="$failed $f"; continue; fi
+  if ! mv -f "$TMP/$f" "$APP/$f"; then failed="$failed $f"; continue; fi
+  echo "$size" > "$APP/.mclp-ok-$f"
+done
+rm -rf "$TMP"
 if [ -n "$failed" ]; then echo "MCLP_ERROR=下载失败:$failed"; exit 21; fi
+for f in ${APP_FILES.map(q).join(" ")}; do
+  if ! verify "$f"; then echo "MCLP_ERROR=安装后校验失败:$f"; exit 22; fi
+done
+echo "MCLP_STEP=downloaded:$need"
 echo "MCLP_APP=1"
 `;
     log.step("下载网关代码");
@@ -100,7 +140,7 @@ echo "MCLP_APP=1"
         return { success: false, message: reason };
     }
     const step = readFlag(result.output, "MCLP_STEP");
-    log.detail("代码来源", step === "cached" ? "复用已有目录" : `已从 GitHub 下载 ${APP_FILES.length} 个文件`);
+    log.detail("代码来源", step === "cached" ? "复用已有的完整文件" : `已从 GitHub 下载：${String(step ?? "").replace(/^downloaded:/, "").trim() || `${APP_FILES.length} 个文件`}`);
     return { success: true, message: "网关代码已就绪" };
 }
 
@@ -164,6 +204,11 @@ export interface HealthResult {
     error?: string;
 }
 
+/** 网关自己的 /health 一定带 service:"mcloud-ai-proxy"；别的服务占着端口时不会有它。 */
+export function isGatewayHealth(json: any): boolean {
+    return json !== null && typeof json === "object" && json.service === "mcloud-ai-proxy";
+}
+
 export async function probeHealth(port: number, timeoutMs: number = 3000): Promise<HealthResult> {
     const result = await httpRequest({ url: `http://127.0.0.1:${port}/health`, timeoutMs });
     if (!result.ok)
@@ -172,6 +217,12 @@ export async function probeHealth(port: number, timeoutMs: number = 3000): Promi
     if (data?.ok === false)
         return { ok: false, json: data, error: "网关自检失败" };
     return { ok: true, json: data };
+}
+
+/** 端口是否被别的程序监听着（http 拿不到 /health 但端口仍有人应答也算）。 */
+async function portAnswered(port: number, timeoutMs: number = 1200): Promise<boolean> {
+    const result = await httpRequest({ url: `http://127.0.0.1:${port}/`, timeoutMs });
+    return result.status > 0;
 }
 
 async function processAlive(pid?: string): Promise<boolean> {
@@ -207,6 +258,8 @@ export interface ServiceState {
     running: boolean;
     starting: boolean;
     message: string;
+    /** 端口被非本插件的服务占用（此时不提供 setupUrl / 不向该端口发消息）。 */
+    portConflict?: boolean;
     port: number;
     baseUrl: string;
     setupUrl: string;
@@ -230,17 +283,24 @@ export async function serviceState(portHint?: number): Promise<ServiceState> {
     let running = false;
     let health: any = null;
     let usedPort = ports[0] ?? DEFAULT_PORT;
+    let conflict = false;
     for (const port of ports) {
         const check = await probeHealth(port, 1800);
-        if (!check.ok)
+        if (!check.ok) {
+            // /health 不可用：若端口仍有人应答，说明被别的服务占用
+            if (!conflict && await portAnswered(port))
+                conflict = true;
             continue;
-        // 只认自己这套网关：/health 里 service 字段
-        if (check.json?.service === "mcloud-ai-proxy" || check.json?.ok === true) {
+        }
+        // 只认自己这套网关：/health 必须带 service:"mcloud-ai-proxy"
+        if (isGatewayHealth(check.json)) {
             running = true;
             health = check.json;
             usedPort = port;
+            conflict = false;
             break;
         }
+        conflict = true;
     }
 
     const alive = running ? true : await processAlive(pid);
@@ -250,10 +310,11 @@ export async function serviceState(portHint?: number): Promise<ServiceState> {
         success: running || alive,
         running,
         starting: !running && alive,
-        message: running ? "服务运行中" : alive ? "服务正在启动" : "服务未运行",
-        port: usedPort,
-        baseUrl: `http://127.0.0.1:${usedPort}`,
-        setupUrl: `http://127.0.0.1:${usedPort}/setup`,
+        message: running ? "服务运行中" : alive ? "服务正在启动" : conflict ? "端口被其他服务占用" : "服务未运行",
+        port: running ? usedPort : (ports[0] ?? DEFAULT_PORT),
+        baseUrl: `http://127.0.0.1:${running ? usedPort : (ports[0] ?? DEFAULT_PORT)}`,
+        setupUrl: `http://127.0.0.1:${running ? usedPort : (ports[0] ?? DEFAULT_PORT)}/setup`,
+        portConflict: conflict,
         version: health?.pkgVersion ?? (health?.version ? `v${health.version}` : undefined),
         model: health?.model,
         tokenReady: health?.authorizationConfigured === true,
@@ -282,6 +343,11 @@ export async function startService(options: StartOptions = {}): Promise<ServiceS
     if (current.running) {
         log.detail("复用", "服务已在运行，跳过启动");
         return { ...current, message: "服务已在运行", logs: log.snapshot() };
+    }
+    if (current.portConflict) {
+        const conflictMessage = `端口 ${port} 已被其他服务占用，无法启动 mc-loud-proxy；请先停掉占用该端口的服务，再点「启动服务」。`;
+        log.detail("端口冲突", conflictMessage);
+        return { ...current, success: false, message: conflictMessage, logs: log.snapshot(), diagnostic: conflictMessage };
     }
 
     if (!current.nodeReady || !current.appReady) {

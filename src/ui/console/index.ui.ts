@@ -57,6 +57,8 @@ export default function Screen(ctx: any): any {
         const port = Number(watch.current.port || 8787);
         const result = await httpRequest({ url: `http://127.0.0.1:${port}/health`, timeoutMs: 2500 });
         const data = result.json || {};
+        // 只认本插件的网关；端口被别的服务占了就不再刷新状态
+        if (data.service !== "mcloud-ai-proxy") return;
         const ready = data.authorizationConfigured === true;
         const expires = S(data.tokenExpiresAt || "");
         if (ready === watch.current.tokenReady && expires === watch.current.tokenExpiresAt) return;
@@ -141,6 +143,11 @@ export default function Screen(ctx: any): any {
                 const state = await refreshStatus();
                 if (state && state.running)
                     return;
+                // 端口被别的服务占着：停止并提示，不自动启动、不打开设置页
+                if (state && state.portConflict) {
+                    pushMessage(state.message || `端口 ${Number(state.port || 8787)} 被其他服务占用`);
+                    return;
+                }
                 if (state && state.starting) {
                     for (let i = 0; i < 20; i++) {
                         await new Promise((resolve) => setTimeout(resolve, SERVICE_CHECK_INTERVAL_MS));
@@ -158,6 +165,7 @@ export default function Screen(ctx: any): any {
     const statusData: any = status || {};
     const running = statusData.running === true;
     const starting = statusData.starting === true;
+    const conflict = statusData.portConflict === true;
     const port = Number(statusData.port || 8787);
     const setupUrl = S(statusData.setupUrl || `http://127.0.0.1:${port}/setup`);
 
@@ -183,7 +191,7 @@ export default function Screen(ctx: any): any {
                 has("CircularProgressIndicator") && (starting || busy === "start")
                     ? UI.CircularProgressIndicator({ width: 42, height: 42, strokeWidth: 3 })
                     : T("mc-loud-proxy", "titleMedium"),
-                T(starting || busy === "start" ? "本地网关启动中，请稍候…" : "mc-loud-proxy 未运行", "bodyMedium"),
+                T(starting || busy === "start" ? "本地网关启动中，请稍候…" : conflict ? `端口 ${port} 被其他服务占用` : "mc-loud-proxy 未运行", "bodyMedium"),
                 message ? Muted(message, "bodySmall", { maxLines: 5 }) : null,
                 !starting && busy !== "start"
                     ? UI.Button({ text: "启动服务", onClick: () => void startGateway(), fillMaxWidth: false })

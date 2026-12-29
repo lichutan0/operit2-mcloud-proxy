@@ -1,6 +1,6 @@
 {
   "name": "operit2-mcloud-proxy",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Operit2 ToolPkg that hosts mc-loud-proxy locally and registers it as an AI provider.",
   "license": "MIT",

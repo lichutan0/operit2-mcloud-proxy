@@ -309,9 +309,40 @@ function endpointsOf(endpoint) {
     const base = text(endpoint).trim().replace(/\/+$/, "") || "http://127.0.0.1:8787/v1";
     const withoutV1 = base.replace(/\/v1$/i, "");
     return {
+        base: withoutV1,
+        health: `${withoutV1}/health`,
         models: `${withoutV1}/v1/models`,
         chat: `${withoutV1}/v1/chat/completions`,
     };
+}
+/**
+ * 确认目标端点确实是本插件的 mc-loud-proxy 网关（/health 的 service 字段必须是 mcloud-ai-proxy）。
+ * 端口被别的程序占用时不能再把对话或设置页交给它。
+ */
+async function verifyGateway(endpoint, zh) {
+    const { health } = endpointsOf(endpoint);
+    let result;
+    try {
+        result = await (0, http_js_1.httpText)({ url: health, method: "GET", timeoutMs: 4000 });
+    }
+    catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return { ok: false, error: zh ? `连不上本机 mc-loud-proxy 网关：${message}（先在侧边栏「mc-loud-proxy」启动服务）` : `Cannot reach the local mc-loud-proxy gateway: ${message} (start it from the sidebar console first)` };
+    }
+    if (result.status < 200 || result.status >= 300) {
+        return { ok: false, error: zh ? `目标端口上的服务不是 mc-loud-proxy（/health 返回 HTTP ${result.status}）。端口可能被其他服务占用，请先停掉占用该端口的服务。` : `The service on that port is not mc-loud-proxy (/health returned HTTP ${result.status}). The port may be occupied by another service.` };
+    }
+    let data = null;
+    try {
+        data = JSON.parse(result.text || "{}");
+    }
+    catch {
+        data = null;
+    }
+    if (data?.service !== "mcloud-ai-proxy") {
+        return { ok: false, error: zh ? "目标端口上的服务不是 mc-loud-proxy（/health 缺少 service=mcloud-ai-proxy）。端口可能被其他服务占用，拒绝继续。" : `The service on that port is not mc-loud-proxy (health has no service="mcloud-ai-proxy"). Refusing to continue.` };
+    }
+    return { ok: true, health: data };
 }
 class SseParser {
     constructor(onData) {
@@ -365,6 +396,9 @@ async function listModels(event) {
     const { models: modelsUrl } = endpointsOf(config?.apiEndpoint);
     const zh = isChinese(config?.locale);
     try {
+        const gate = await verifyGateway(config?.apiEndpoint, zh);
+        if (!gate.ok)
+            return { models: [], notice: gate.error };
         const result = await (0, http_js_1.httpText)({ url: modelsUrl, method: "GET", timeoutMs: 15000 });
         if (result.status < 200 || result.status >= 300) {
             return { models: [], notice: zh ? `mc-loud-proxy 返回 HTTP ${result.status}` : `mc-loud-proxy returned HTTP ${result.status}` };
@@ -397,14 +431,11 @@ function item0Efforts(efforts) {
 async function testConnection(event) {
     const config = event?.eventPayload?.config;
     const zh = isChinese(config?.locale);
-    const base = text(config?.apiEndpoint).trim().replace(/\/+$/, "") || "http://127.0.0.1:8787/v1";
+    const gate = await verifyGateway(config?.apiEndpoint, zh);
+    if (!gate.ok)
+        return { success: false, error: gate.error };
     try {
-        const healthUrl = `${base.replace(/\/v1$/i, "")}/health`;
-        const health = await (0, http_js_1.httpText)({ url: healthUrl, method: "GET", timeoutMs: 5000 });
-        if (health.status < 200 || health.status >= 300) {
-            return { success: false, error: zh ? `网关 /health 返回 HTTP ${health.status}` : `Gateway /health returned HTTP ${health.status}` };
-        }
-        const data = JSON.parse(health.text || "{}");
+        const data = gate.health ?? {};
         if (!data?.authorizationConfigured) {
             return {
                 success: false,
@@ -465,6 +496,10 @@ async function sendMessage(event) {
     if (apiKey)
         headers.authorization = apiKey.startsWith("Bearer ") ? apiKey : `Bearer ${apiKey}`;
     const { chat: chatUrl } = endpointsOf(config?.apiEndpoint);
+    // 发消息前先确认目标端口确实是本插件的网关，避免把对话交给占着端口的其他服务。
+    const gate = await verifyGateway(config?.apiEndpoint, zh);
+    if (!gate.ok)
+        throw new Error(gate.error);
     const emitter = createEmitter();
     const forwarded = new Map();
     const onCall = (delta) => {

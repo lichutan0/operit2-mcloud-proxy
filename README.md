@@ -82,6 +82,7 @@
 | `/root/operit_mcloud_proxy/node` | 系统 Node < 18 时才下载的 Node（20.x，npmmirror 优先，nodejs.org 兜底） |
 
 - 网关只监听 `127.0.0.1:8787`，无 npm 依赖。
+- 启动前会核验 `/health` 的 `service` 字段必须是 `mcloud-ai-proxy`；端口被其他服务占用时停止并提示，不自动启动、不打开设置页。
 - 启动方式：`PORT=8787 HOST=127.0.0.1 OPERIT_MCLOUD_PROXY=operit_mcloud_proxy setsid nohup node server.mjs >> proxy.log 2>&1 &`
 - 停止只杀带 `OPERIT_MCLOUD_PROXY=operit_mcloud_proxy` 环境标记的进程，避免误杀其他 node 进程。
 - 网关自带的其它环境变量（`PROXY_KEY`、`ADMIN_TOKEN`、`THINK_WHEN_UNSPECIFIED` 等）见上游 README，
@@ -91,11 +92,11 @@
 
 | 现象 | 处理 |
 |---|---|
-| 启动失败 / 首次很慢 | 首次会下载网关代码（约几 MB）与可能下载 Node，看侧边栏提示与 `/root/operit_mcloud_proxy/data/proxy.log` |
+| 启动失败 / 首次很慢 | 首次会下载网关代码（约几 MB）与可能下载 Node，看侧边栏提示与 `/root/operit_mcloud_proxy/data/proxy.log`。下载先落到 `data/app-download` 临时目录，逐个校验后才移入 `app/`；中断后重试只补缺失或不完整的文件 |
 | 提示未配置令牌 / 对话直接报错 | 打开 `/setup` 粘贴令牌，或用 TokenCatcher 推送；`testConnection` 会直接给出提示 |
 | 拉不到模型 | 确认侧边栏网关处于运行状态；`/health` 应返回 `{"ok":true,"service":"mcloud-ai-proxy"}` |
 | AI 调工具后说「没拿到结果」 | 已修复：旧实现只读历史 turn 的纯文本字段，读不到新版 Operit 的 `parts` 结构。请确认插件版本 ≥ 0.1.0 且已从市场/本地更新 |
-| 端口被占用 | 改 `/root/operit_mcloud_proxy/app/config.json` 的端口，并在提供商端点里同步改成同端口 |
+| 端口被占用 | 网关只监听 `127.0.0.1:8787` 且 `/health` 必须带 `service:"mcloud-ai-proxy"`。若 8787 被别的程序占着，管理台会提示「端口被其他服务占用」并停止，不会打开对方页面；提供商也会在发消息前用 `/health` 核验来源，不是本插件网关就直接拒绝 |
 
 ## 5. 目录结构
 
@@ -134,8 +135,9 @@ TypeScript 5 编译：把 PackageBuilder Skill 的 `types/` 复制到项目同�
 ## 7. 开发自测
 
 ```bash
-node test/provider-check.js          # 起本地假 OpenAI 服务，验证流式文本 / usage / tool_calls / 401 错误路径
+node test/provider-check.js          # 起本地假 OpenAI 服务，验证流式文本 / usage / tool_calls / 端口来源校验 / 401 错误路径
 node test/structured-parts-check.js  # 验证新版 parts 结构的 tool_call / tool_result 能正确配对并回传模型
+node test/install-check.js           # 真实下载校验：中断后重试、缓存命中、补缺、下载失败不留半成品（需外网）
 ```
 
 在真实 Operit2 环境中已验证：插件导入与启用、侧边栏管理台渲染、网关启动与 `/health`、

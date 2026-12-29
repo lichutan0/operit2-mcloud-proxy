@@ -169,12 +169,32 @@ async function main() {
     if (!toolReply.toolCalls || toolReply.toolCalls.length !== 1 || toolReply.toolCalls[0].function.arguments !== "{\"path\":\".\"}") throw new Error("toolReply failed: " + JSON.stringify(toolReply));
     console.log("tool call ok:", JSON.stringify(toolReply.toolCalls));
 
-    // 错误路径：HTTP 401
+    // 错误路径一：端口被别的服务占用（/health 不是 mcloud-ai-proxy）→ 直接拒绝，不去发消息
     const badServer = http.createServer((req, res) => { res.writeHead(401, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "invalid proxy api key" } })); });
     await new Promise((resolve) => badServer.listen(18788, "127.0.0.1", resolve));
     let failed = false;
     try {
         await provider.sendMessage({ eventPayload: { ...payloadBase, config: { ...payloadBase.config, apiEndpoint: "http://127.0.0.1:18788/v1" }, chatHistory: [{ kind: "USER", content: "hi" }] } });
+    } catch (e) {
+        failed = String(e.message).includes("不是 mc-loud-proxy") && String(e.message).includes("401");
+    }
+    if (!failed) throw new Error("foreign-port guard did not reject");
+    console.log("foreign port guard ok");
+
+    // 错误路径二：确认是本插件网关，但对话接口返回 401 → 把 401 与网关错误信息抛出来
+    const authServer = http.createServer((req, res) => {
+        if (req.url.endsWith("/health")) {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true, service: "mcloud-ai-proxy" }));
+            return;
+        }
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "invalid proxy api key" } }));
+    });
+    await new Promise((resolve) => authServer.listen(18789, "127.0.0.1", resolve));
+    failed = false;
+    try {
+        await provider.sendMessage({ eventPayload: { ...payloadBase, config: { ...payloadBase.config, apiEndpoint: "http://127.0.0.1:18789/v1" }, chatHistory: [{ kind: "USER", content: "hi" }] } });
     } catch (e) {
         failed = String(e.message).includes("401") && String(e.message).includes("invalid proxy api key");
     }
@@ -183,6 +203,7 @@ async function main() {
 
     server.close();
     badServer.close();
+    authServer.close();
     console.log("ALL OK");
 }
 
