@@ -101,8 +101,8 @@ async function main() {
             if (req.url.endsWith("/v1/models")) {
                 res.writeHead(200, { "content-type": "application/json" });
                 res.end(JSON.stringify({ object: "list", data: [
-                    { id: "huoshan_deepseek_v4_1_flash", display_name: "DeepSeek-V4.1-Flash", reasoning: true },
-                    { id: "blian_qwen38_max", display_name: "qwen3.8-Max" },
+                    { id: "huoshan_deepseek_v4_1_flash", display_name: "DeepSeek-V4.1-Flash", reasoning: true, max_input_length: 40000 },
+                    { id: "blian_qwen38_max", display_name: "qwen3.8-Max", max_input_length: 800000 },
                 ] }));
                 return;
             }
@@ -169,6 +169,24 @@ async function main() {
     const models = await provider.listModels({ eventPayload: payloadBase });
     if (!models.models || models.models.length !== 2 || models.models[0].id !== "huoshan_deepseek_v4_1_flash") throw new Error("listModels failed: " + JSON.stringify(models));
     console.log("listModels ok:", JSON.stringify(models.models.map((m) => m.id)));
+    if (models.models[0].contextTokens !== 40000) throw new Error("contextTokens not declared: " + JSON.stringify(models.models[0]));
+    if (models.models[0].canDisableThinking !== true || !models.models[0].efforts) throw new Error("thinking levels not declared: " + JSON.stringify(models.models[0]));
+    console.log("model facts ok:", JSON.stringify({ contextTokens: models.models[0].contextTokens, efforts: models.models[0].efforts }));
+
+    // 上下文占用估算：与 sendMessage 同源的历史转换（含工具调用/结果、system、工具 schema）
+    const bigHistory = [
+        { kind: "USER", content: "帮我看下文件" },
+        { kind: "ASSISTANT", content: "", parts: [
+            { kind: "tool_call", toolName: "read_file", toolCallId: "t1", arguments: { values: { path: { kind: "string", text: "/tmp/a.txt" } } } },
+            { kind: "tool_result", toolName: "read_file", toolCallId: "t1", content: "文件内容" + "x".repeat(400) },
+        ] },
+    ];
+    const counted = provider.calculateInputTokens({ eventPayload: { ...payloadBase, chatHistory: bigHistory, availableTools: [{ name: "read_file", description: "读", parametersStructured: [{ name: "path", type: "string", description: "p", required: true }] }] } });
+    const tokens = Number(counted.tokens);
+    // 400 字符英文 ≈ 100 token，中文按 1 字 1 token
+    if (!(tokens > 100 && tokens < 400)) throw new Error("input tokens implausible: " + tokens);
+    if (counted.tokens === Math.ceil(("帮我看下文件".length + "文件内容".length + 400) / 4)) throw new Error("still using the old naive formula: " + tokens);
+    console.log("input tokens estimate ok:", tokens);
 
     const test = await provider.testConnection({ eventPayload: payloadBase });
     if (!test.success) throw new Error("testConnection failed: " + JSON.stringify(test));

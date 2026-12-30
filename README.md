@@ -47,6 +47,12 @@
   档位从自定义参数（`reasoning_effort`、`reasoningEffort`、`effort`、`reasoning_level`、`thinking_level` 等）读取；
   都没给时：开 → `medium`，关 → `off`，未传则不发送（网关默认不思考）。`listModels` 对 `reasoning: true` 的模型
   声明 `efforts: ["low","medium","high"]` 与 `canDisableThinking: true`，这样宿主的思考档位选择器才会出现在模型上。
+- **上下文占用（`calculateInputTokens`）**：与 `sendMessage` 用同一套历史转换（`eventsOf` → `chatMessages`），统计
+  **实际要发给网关的内容**（正文 + 工具调用/结果 + system + 工具 schema），估算口径为中文 1 字 1 token、其余 4 字符 1 token。
+  早期版本只按 `turn.content.length / 4` 估算：新版历史把正文放在 `parts` 里、`turn.content` 是空的，于是占用显示成个位数。
+- **模型窗口（`contextTokens`）**：网关 `/v1/models` 带 `max_input_length`（qwen3.8-max = 800000，deepseek-v4.1-flash = 40000），
+  `listModels` 把它声明为 `contextTokens`，上下文占用百分比才会按该模型的真实窗口算。宿主的模型配置里「上下文长度」是
+  独立保存的（且以 K 为单位，200000 会显示成 200K），需要时可 `model context-set` 手动对齐。
 - **历史与工具结果**：兼容 Operit 两代历史格式 ——
   - 新版结构化 `parts`（`kind: "tool_call"` / `"tool_result"`，带 `toolCallId`、`toolName`、`arguments.values`、`content`）；
   - 旧版纯文本 `<tool name="…"><param …>` / `<tool_result>` 标记。
@@ -97,13 +103,13 @@
   可在 `/root/operit_mcloud_proxy/app/config.json` 里配置。
 
 ## 4. 常见问题
-
 | 现象 | 处理 |
 |---|---|
 | 启动失败 / 首次很慢 | 首次会下载网关代码（约几 MB）与可能下载 Node，看侧边栏提示与 `/root/operit_mcloud_proxy/data/proxy.log`。下载先落到 `data/app-download` 临时目录，逐个校验后才移入 `app/`；中断后重试只补缺失或不完整的文件 |
 | 提示未配置令牌 / 对话直接报错 | 打开 `/setup` 粘贴令牌，或用 TokenCatcher 推送；`testConnection` 会直接给出提示 |
 | 拉不到模型 | 确认侧边栏网关处于运行状态；`/health` 应返回 `{"ok":true,"service":"mcloud-ai-proxy"}` |
 | AI 调工具后说「没拿到结果」 | 已修复：旧实现只读历史 turn 的纯文本字段，读不到新版 Operit 的 `parts` 结构。请确认插件版本 ≥ 0.1.0 且已从市场/本地更新 |
+| 上下文占用显示得不对（很小或 0） | 插件 0.1.4 起按真实发送内容估算（含 parts 里的正文、工具调用与结果、system、工具 schema）；若是百分比不对，检查模型配置的上下文长度（`model context-set`）是否与模型窗口一致 |
 | 端口被占用 | 网关只监听 `127.0.0.1:8787` 且 `/health` 必须带 `service:"mcloud-ai-proxy"`。若 8787 被别的程序占着，管理台会提示「端口被其他服务占用」并停止，不会打开对方页面；提供商也会在发消息前用 `/health` 核验来源，不是本插件网关就直接拒绝 |
 
 ## 5. 目录结构

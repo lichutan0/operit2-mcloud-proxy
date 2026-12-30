@@ -456,6 +456,11 @@ async function listModels(event) {
                 name: (typeof item?.display_name === "string" && item.display_name) || item.id,
                 capabilities: { toolCall: true },
             };
+            // 网关 /v1/models 带 max_input_length（各模型不同：qwen3.8-max 800000，deepseek 40000）。
+            // 声明给宿主，上下文占用百分比才会按该模型的窗口算，而不是一个默认值。
+            const contextTokens = Number(item?.max_input_length ?? item?.context_length ?? 0);
+            if (Number.isFinite(contextTokens) && contextTokens > 0)
+                model.contextTokens = contextTokens;
             if (item?.reasoning === true) {
                 // 宿主据此显示思考档位选择器；网关自身支持 reasoning_effort 多档 + off
                 model.efforts = ["low", "medium", "high"];
@@ -504,10 +509,46 @@ async function testConnection(event) {
         };
     }
 }
+/** 估算一段文本的 token 数：中文按 1 字 1 token，其余按 4 字符 1 token。 */
+function estimateTokens(value) {
+    let n = 0;
+    for (const ch of value) {
+        const cp = ch.codePointAt(0) ?? 0;
+        if ((cp >= 0x3400 && cp <= 0x9fff) || (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xff00 && cp <= 0xffef))
+            n += 1;
+        else
+            n += 0.25;
+    }
+    return Math.ceil(n);
+}
+/** 整段历史转成即将发给网关的 OpenAI messages，再统计它们的 token 数。 */
+function messagesText(history) {
+    const messages = chatMessages(eventsOf(history));
+    return messages.map((message) => {
+        let line = text(message.role) + ": " + text(message.content);
+        for (const call of Array.isArray(message.tool_calls) ? message.tool_calls : []) {
+            const fn = asObject(asObject(call).function);
+            line += ` | tool_call ${text(fn.name)}(${text(fn.arguments)})`;
+        }
+        return line;
+    }).join("\n");
+}
+/**
+ * 估算当前上下文占用：与 sendMessage 用同一套历史转换，算「实际会发送的内容」，
+ * 再算上 system 提示与工具 schema。宿主用这个数字算 currentWindowSize（上下文占用）。
+ */
 function calculateInputTokens(event) {
-    const history = Array.isArray(event?.eventPayload?.chatHistory) ? event.eventPayload.chatHistory : [];
-    const total = history.reduce((sum, turn) => sum + text(turn?.content).length, 0);
-    return { tokens: Math.ceil(total / 4) };
+    const payload = event?.eventPayload;
+    const history = (Array.isArray(payload?.chatHistory) ? payload.chatHistory : []);
+    const system = systemText(history);
+    let total = estimateTokens(messagesText(history));
+    if (system)
+        total += estimateTokens("system: " + system);
+    const tools = toolsOf(payload?.availableTools);
+    if (tools.length)
+        total += estimateTokens(JSON.stringify(tools));
+    // 工具调用一起统计（AskUser 之外不额外加开销）；至少给 1
+    return { tokens: Math.max(1, total) };
 }
 async function sendMessage(event) {
     const payload = event?.eventPayload;
