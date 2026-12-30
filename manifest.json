@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "toolpkg_id": "com.operit.mcloud_proxy",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "api_version": "2.0.1",
   "author": "operit",
   "main": "dist/main.js",

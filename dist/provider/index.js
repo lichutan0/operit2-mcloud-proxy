@@ -560,6 +560,8 @@ async function sendMessage(event) {
             return false;
         if (delta.name && !known.has(delta.name))
             return false;
+        // 思考块要先闭合再发工具调用，否则 `</think>` 会落到 toolCall 之后（表现为正文里多出「。</think>」）
+        emitter.endThinking();
         const id = delta.id || forwarded.get(delta.index)?.id || `call_${delta.index}`;
         const name = delta.name || forwarded.get(delta.index)?.name || "";
         forwarded.set(delta.index, { id, name });
@@ -709,7 +711,8 @@ async function streamChat(options) {
 }
 /** 文本分片聚合：按 ~64 字符向宿主发送 chunk，减少桥接次数。
  *  思考内容（reasoning_content）用 `<think>…</think>` 包裹后随文本一起推给宿主，
- *  Operit 会把 `<think>` 块渲染成可折叠的思考面板。 */
+ *  Operit 会把 `<think>` 块渲染成可折叠的思考面板。
+ *  必须在发出 toolCall 之前结束思考块，否则 `</think>` 会落到工具调用之后的新 part 里。 */
 function createEmitter() {
     let pending = "";
     let inThink = false;
@@ -758,6 +761,10 @@ function createEmitter() {
                 send(pending);
                 pending = "";
             }
+        },
+        endThinking() {
+            if (inThink)
+                endThink();
         },
         flush() {
             if (inThink)

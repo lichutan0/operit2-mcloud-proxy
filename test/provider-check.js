@@ -125,6 +125,16 @@ async function main() {
                     res.end();
                     return;
                 }
+                if (parsed.messages && parsed.messages.some((m) => String(m.content).includes("THINK_TOOL"))) {
+                    res.writeHead(200, { "content-type": "text/event-stream" });
+                    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant", content: "" } }] })}\n\n`);
+                    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: "先看看目录。" } }] })}\n\n`);
+                    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_tt", type: "function", function: { name: "list_files", arguments: "{\"path\":\".\"}" } }] } }] })}\n\n`);
+                    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
+                    res.write("data: [DONE]\n\n");
+                    res.end();
+                    return;
+                }
                 if (parsed.messages && parsed.messages.some((m) => String(m.content).includes("CALL_TOOL"))) {
                     res.writeHead(200, { "content-type": "text/event-stream" });
                     res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "我来查一下。 " } }] })}\n\n`);
@@ -178,6 +188,23 @@ async function main() {
     if (!thinkStreamed.endsWith("答案是 42")) throw new Error("text after thinking missing: " + JSON.stringify(thinkStreamed.slice(-60)));
     if (thinkReply.text !== "答案是 42") throw new Error("final text should stay clean (no think markup): " + JSON.stringify(thinkReply.text));
     console.log("thinking stream ok:", JSON.stringify(thinkStreamed));
+
+    // 思考 + 工具调用：</think> 必须在 toolCall 之前发出，不能落到后面
+    captured.length = 0;
+    await provider.sendMessage({ eventPayload: {
+        ...payloadBase,
+        enableThinking: true,
+        chatHistory: [{ kind: "USER", content: "THINK_TOOL 看看目录" }],
+        availableTools: [{ name: "list_files", description: "列出目录", parametersStructured: [{ name: "path", type: "string", description: "目录", required: true }] }],
+    } });
+    const order = captured.map((x) => x.toolCall ? "toolCall" : x.toolCallsDone ? "toolCallsDone" : String(x.chunk ?? ""));
+    const closeAt = order.findIndex((s) => s.includes("</think>"));
+    const callAt = order.findIndex((s) => s === "toolCall");
+    if (closeAt < 0 || callAt < 0) throw new Error("missing close or toolCall: " + JSON.stringify(order));
+    if (closeAt > callAt) throw new Error("</think> came after toolCall: " + JSON.stringify(order));
+    const joined = order.filter((s) => s !== "toolCall" && s !== "toolCallsDone").join("");
+    if (!/^<think>先看看目录。<\/think>\n$/.test(joined)) throw new Error("think block not self-contained: " + JSON.stringify(joined));
+    console.log("think+tool order ok:", JSON.stringify(order));
 
     // 自定义参数给了档位时应原样透传（宿主只传布尔 openThinking，档位靠参数）
     captured.length = 0;

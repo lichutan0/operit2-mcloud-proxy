@@ -41,6 +41,8 @@
 - **思考（reasoning）**：网关的 `delta.reasoning_content`（或 `delta.reasoning`）增量累积后，以 `<think>…</think>` 包裹随文本一起
   通过 `sendIntermediateResult({ chunk })` 推给宿主；Operit 会把 `<think>` 块渲染成可折叠思考面板。最终返回的 `text` 不含
   think 标记。历史里的 `thinking` / `status` part 不回灌给模型。
+  思考与工具调用同时出现时，**先发 `</think>` 再发 `toolCall`**——否则 `</think>` 会落到 tool_call 之后的新 part 里，
+  正文里会多出一段「。</think>」。
 - **思考档位**：`reasoning_effort` 取值 `low` / `medium` / `high` / `max` / `off`。宿主只传布尔的 `enableThinking`，
   档位从自定义参数（`reasoning_effort`、`reasoningEffort`、`effort`、`reasoning_level`、`thinking_level` 等）读取；
   都没给时：开 → `medium`，关 → `off`，未传则不发送（网关默认不思考）。`listModels` 对 `reasoning: true` 的模型
