@@ -38,7 +38,13 @@
 - **工具调用**：`delta.tool_calls` 按 `index` 合并，逐个 `sendIntermediateResult({ toolCall: { index, id, function: { name, arguments } } })`，
   全部发完后 `sendIntermediateResult({ toolCallsDone: true })`，并在返回值里带上 `toolCalls`。
 - **用量**：`stream_options.include_usage = true`，读取 `prompt_tokens` / `completion_tokens` / `prompt_tokens_details.cached_tokens`。
-- **思考档位**：`enableThinking === true → reasoning_effort: "medium"`；`false → "off"`；未指定时整个字段不发送（网关默认不思考）。
+- **思考（reasoning）**：网关的 `delta.reasoning_content`（或 `delta.reasoning`）增量累积后，以 `<think>…</think>` 包裹随文本一起
+  通过 `sendIntermediateResult({ chunk })` 推给宿主；Operit 会把 `<think>` 块渲染成可折叠思考面板。最终返回的 `text` 不含
+  think 标记。历史里的 `thinking` / `status` part 不回灌给模型。
+- **思考档位**：`reasoning_effort` 取值 `low` / `medium` / `high` / `max` / `off`。宿主只传布尔的 `enableThinking`，
+  档位从自定义参数（`reasoning_effort`、`reasoningEffort`、`effort`、`reasoning_level`、`thinking_level` 等）读取；
+  都没给时：开 → `medium`，关 → `off`，未传则不发送（网关默认不思考）。`listModels` 对 `reasoning: true` 的模型
+  声明 `efforts: ["low","medium","high"]` 与 `canDisableThinking: true`，这样宿主的思考档位选择器才会出现在模型上。
 - **历史与工具结果**：兼容 Operit 两代历史格式 ——
   - 新版结构化 `parts`（`kind: "tool_call"` / `"tool_result"`，带 `toolCallId`、`toolName`、`arguments.values`、`content`）；
   - 旧版纯文本 `<tool name="…"><param …>` / `<tool_result>` 标记。
@@ -135,9 +141,10 @@ TypeScript 5 编译：把 PackageBuilder Skill 的 `types/` 复制到项目同�
 ## 7. 开发自测
 
 ```bash
-node test/provider-check.js          # 起本地假 OpenAI 服务，验证流式文本 / usage / tool_calls / 端口来源校验 / 401 错误路径
+node test/provider-check.js          # 起本地假 OpenAI 服务，验证流式文本 / usage / thinking / tool_calls / 端口来源校验 / 401 错误路径
 node test/structured-parts-check.js  # 验证新版 parts 结构的 tool_call / tool_result 能正确配对并回传模型
 node test/install-check.js           # 真实下载校验：中断后重试、缓存命中、补缺、下载失败不留半成品（需外网）
+node test/thinking-live-check.js     # 真实网关：enableThinking=true 时思考内容确实以 <think> 块流出（需网关运行且令牌有效）
 ```
 
 在真实 Operit2 环境中已验证：插件导入与启用、侧边栏管理台渲染、网关启动与 `/health`、

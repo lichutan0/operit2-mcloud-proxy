@@ -6,6 +6,7 @@ const http = require("http");
 const path = require("path");
 
 const captured = [];
+let lastChatBody = null;
 globalThis.sendIntermediateResult = (value) => captured.push(value);
 
 // 最小 OkHttp 实现：转发到本地 node:http，并按 chunk 事件回调
@@ -112,6 +113,18 @@ async function main() {
             }
             if (req.url.endsWith("/v1/chat/completions")) {
                 const parsed = JSON.parse(body || "{}");
+                lastChatBody = parsed;
+                if (parsed.messages && parsed.messages.some((m) => String(m.content).includes("THINK_TEST"))) {
+                    res.writeHead(200, { "content-type": "text/event-stream" });
+                    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant", content: "" } }] })}\n\n`);
+                    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: "先想想，" } }] })}\n\n`);
+                    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: "再作答。" } }] })}\n\n`);
+                    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "答案是 42" } }] })}\n\n`);
+                    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+                    res.write("data: [DONE]\n\n");
+                    res.end();
+                    return;
+                }
                 if (parsed.messages && parsed.messages.some((m) => String(m.content).includes("CALL_TOOL"))) {
                     res.writeHead(200, { "content-type": "text/event-stream" });
                     res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "我来查一下。 " } }] })}\n\n`);
@@ -155,6 +168,28 @@ async function main() {
     if (reply.text !== "你好，世界！") throw new Error("plain reply failed: " + JSON.stringify(reply));
     if (!reply.usage || reply.usage.input !== 5 || reply.usage.output !== 3) throw new Error("usage failed: " + JSON.stringify(reply));
     console.log("plain stream ok:", JSON.stringify(reply));
+
+    captured.length = 0;
+    const thinkReply = await provider.sendMessage({ eventPayload: { ...payloadBase, enableThinking: true, chatHistory: [{ kind: "USER", content: "THINK_TEST 说说" }] } });
+    const thinkStreamed = captured.filter((x) => x.chunk).map((x) => x.chunk).join("");
+    if (!thinkStreamed.startsWith("<think>")) throw new Error("thinking block not opened with <think>: " + JSON.stringify(thinkStreamed.slice(0, 80)));
+    if (!thinkStreamed.includes("先想想，再作答。")) throw new Error("thinking text missing from stream: " + JSON.stringify(thinkStreamed));
+    if (!thinkStreamed.includes("</think>\n")) throw new Error("thinking block not closed: " + JSON.stringify(thinkStreamed.slice(-80)));
+    if (!thinkStreamed.endsWith("答案是 42")) throw new Error("text after thinking missing: " + JSON.stringify(thinkStreamed.slice(-60)));
+    if (thinkReply.text !== "答案是 42") throw new Error("final text should stay clean (no think markup): " + JSON.stringify(thinkReply.text));
+    console.log("thinking stream ok:", JSON.stringify(thinkStreamed));
+
+    // 自定义参数给了档位时应原样透传（宿主只传布尔 openThinking，档位靠参数）
+    captured.length = 0;
+    await provider.sendMessage({ eventPayload: {
+        ...payloadBase,
+        enableThinking: true,
+        modelParameters: [{ id: "reasoning_effort", name: "reasoning_effort", value: "high", type: "string", category: "reasoning", enabled: true, custom: true }],
+        chatHistory: [{ kind: "USER", content: "THINK_TEST 说说" }],
+    } });
+    const effortSent = lastChatBody && lastChatBody.messages ? lastChatBody.reasoning_effort : undefined;
+    if (effortSent !== "high") throw new Error("reasoning_effort from modelParameters not forwarded: " + JSON.stringify(effortSent));
+    console.log("effort param ok:", JSON.stringify(effortSent));
 
     captured.length = 0;
     const toolReply = await provider.sendMessage({ eventPayload: {

@@ -137,6 +137,8 @@ function eventsOf(history) {
                 const pk = text(part.kind);
                 if (pk === "tool_call" || pk === "tool_result")
                     continue;
+                if (pk === "thinking" || pk === "status")
+                    continue; // 思考/状态不回灌给模型
                 const body = text(part.content);
                 if (body)
                     events.push({ kind: "text", role, content: body });
@@ -226,8 +228,9 @@ function chatMessages(events) {
     for (const event of events) {
         if (event.kind === "text") {
             out.push({ role: event.role, content: event.content });
+            continue;
         }
-        else if (event.kind === "call") {
+        if (event.kind === "call") {
             const last = out[out.length - 1];
             const call = { id: event.id, type: "function", function: { name: event.name, arguments: event.arguments } };
             if (last && last.role === "assistant") {
@@ -301,6 +304,45 @@ function headerValue(headers, wanted) {
     for (const key of Object.keys(headers || {})) {
         if (key.toLowerCase() === lower)
             return headers[key];
+    }
+    return undefined;
+}
+/** 宿主只把思考开关（enableThinking 布尔）传给 ToolPkg 供应商；档位来自自定义参数。 */
+const EFFORT_NAMES = ["reasoning_effort", "reasoningEffort", "effort", "reasoning_level", "reasoningLevel", "thinking_level", "thinkingLevel"];
+function effortOf(config, modelParameters) {
+    const groups = [config?.customParameters, modelParameters];
+    const pick = (value) => {
+        if (typeof value === "boolean")
+            return value ? undefined : "off";
+        if (typeof value === "string" && value.trim())
+            return value.trim().toLowerCase();
+        return undefined;
+    };
+    for (const group of groups) {
+        if (Array.isArray(group)) {
+            for (const item of group) {
+                if (item === null || typeof item !== "object")
+                    continue;
+                const parameter = asObject(item);
+                if (parameter.enabled === false)
+                    continue;
+                const names = [parameter.id, parameter.name, parameter.key].map((v) => text(v));
+                if (!names.some((name) => EFFORT_NAMES.includes(name)))
+                    continue;
+                const effort = pick(parameter.value ?? parameter.valueText);
+                if (effort)
+                    return effort;
+            }
+        }
+        else if (group && typeof group === "object") {
+            for (const [name, value] of Object.entries(asObject(group))) {
+                if (!EFFORT_NAMES.includes(name))
+                    continue;
+                const effort = pick(value);
+                if (effort)
+                    return effort;
+            }
+        }
     }
     return undefined;
 }
@@ -414,8 +456,11 @@ async function listModels(event) {
                 name: (typeof item?.display_name === "string" && item.display_name) || item.id,
                 capabilities: { toolCall: true },
             };
-            if (item?.reasoning === true)
+            if (item?.reasoning === true) {
+                // 宿主据此显示思考档位选择器；网关自身支持 reasoning_effort 多档 + off
                 model.efforts = ["low", "medium", "high"];
+                model.canDisableThinking = true;
+            }
             options.push(model);
         }
         return { models: options };
@@ -486,10 +531,18 @@ async function sendMessage(event) {
     };
     if (tools.length)
         body.tools = tools;
-    if (payload?.enableThinking === true)
+    // 思考：宿主只给布尔开关，档位来自自定义参数（reasoning_effort 等）。
+    // 网关的 reasoning_effort 支持 off/low/medium/high/max；不传则按缺省不思考。
+    const requestedEffort = effortOf(config, payload?.modelParameters);
+    if (requestedEffort) {
+        body.reasoning_effort = requestedEffort;
+    }
+    else if (payload?.enableThinking === true) {
         body.reasoning_effort = "medium";
-    else if (payload?.enableThinking === false)
+    }
+    else if (payload?.enableThinking === false) {
         body.reasoning_effort = "off";
+    }
     const custom = headersOf(config?.customHeaders);
     const headers = { "content-type": "application/json", "accept": "text/event-stream" };
     const apiKey = headerValue(custom, "authorization") || text(config?.apiKey);
@@ -544,7 +597,7 @@ async function sendMessage(event) {
 /** 发送请求并把 SSE 转成文本/工具调用/usage；返回累计结果。 */
 async function streamChat(options) {
     const { url, headers, body, emitter, onCall, zh } = options;
-    const outcome = { text: "", toolCalls: [] };
+    const outcome = { text: "", reasoning: "", toolCalls: [] };
     const calls = new Map();
     let status = 0;
     let rawBody = "";
@@ -581,6 +634,14 @@ async function streamChat(options) {
         for (const part of Array.isArray(parsed?.choices) ? parsed.choices : []) {
             const choice = asObject(part);
             const delta = asObject(choice.delta);
+            // 思考内容（网关的 reasoning_content 增量）：Operit 把 <think>…</think> 渲染成思考块
+            const thought = typeof delta.reasoning_content === "string" && delta.reasoning_content
+                ? delta.reasoning_content
+                : typeof delta.reasoning === "string" && delta.reasoning ? delta.reasoning : "";
+            if (thought && thought !== "null") {
+                outcome.reasoning += thought;
+                emitter.reasoning(thought);
+            }
             if (typeof delta.content === "string" && delta.content) {
                 outcome.text += delta.content;
                 emitter.push(delta.content);
@@ -646,23 +707,64 @@ async function streamChat(options) {
     }
     return outcome;
 }
-/** 文本分片聚合：按 ~64 字符向宿主发送 chunk，减少桥接次数。 */
+/** 文本分片聚合：按 ~64 字符向宿主发送 chunk，减少桥接次数。
+ *  思考内容（reasoning_content）用 `<think>…</think>` 包裹后随文本一起推给宿主，
+ *  Operit 会把 `<think>` 块渲染成可折叠的思考面板。 */
 function createEmitter() {
     let pending = "";
+    let inThink = false;
+    const send = (text) => {
+        if (text)
+            sendIntermediateResult({ chunk: text });
+    };
+    const startThink = () => {
+        if (pending) {
+            send(pending);
+            pending = "";
+        }
+        if (!inThink) {
+            inThink = true;
+            send("<think>");
+        }
+    };
+    const endThink = () => {
+        if (pending) {
+            send(pending);
+            pending = "";
+        }
+        if (inThink) {
+            inThink = false;
+            send("</think>\n");
+        }
+    };
     return {
-        push(text) {
+        reasoning(text) {
+            if (!text)
+                return;
+            startThink();
             pending += text;
             if (pending.length >= 64) {
-                const chunk = pending;
+                send(pending);
                 pending = "";
-                sendIntermediateResult({ chunk });
+            }
+        },
+        push(text) {
+            if (!text)
+                return;
+            if (inThink)
+                endThink();
+            pending += text;
+            if (pending.length >= 64) {
+                send(pending);
+                pending = "";
             }
         },
         flush() {
+            if (inThink)
+                endThink();
             if (pending) {
-                const chunk = pending;
+                send(pending);
                 pending = "";
-                sendIntermediateResult({ chunk });
             }
         },
     };
